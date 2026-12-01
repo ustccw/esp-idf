@@ -11,6 +11,8 @@
 
 #include "esp_blufi_api.h"
 #include "esp_err.h"
+#include "sdkconfig.h"
+#include "soc/soc_caps.h"
 
 #ifdef CONFIG_BT_NIMBLE_ENABLED
 #include "nimble/ble.h"
@@ -48,6 +50,10 @@ void esp_blufi_gatt_svr_register_cb(struct ble_gatt_register_ctxt *ctxt, void *a
 /* Initialise gatt server */
 int esp_blufi_gatt_svr_init(void);
 int esp_blufi_gatt_svr_deinit(void);
+
+#if !SOC_MPI_SUPPORTED
+void esp_blufi_rx_worker_release(void);
+#endif
 
 /**
  * @brief Initialize the BTC task used by NimBLE BluFi.

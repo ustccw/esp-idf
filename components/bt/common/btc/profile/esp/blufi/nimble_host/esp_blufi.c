@@ -43,7 +43,7 @@ const static char *TAG = "BLUFI_EXAMPLE";
 
 #if !SOC_MPI_SUPPORTED
 #define BLUFI_RX_QUEUE_LEN       8
-#define BLUFI_RX_TASK_STACK_SIZE 8192
+#define BLUFI_RX_TASK_STACK_SIZE 4096
 #define BLUFI_RX_TASK_PRIO       (tskIDLE_PRIORITY + 1)
 
 typedef struct {
@@ -54,20 +54,41 @@ typedef struct {
 
 static QueueHandle_t s_blufi_rx_queue;
 static TaskHandle_t s_blufi_rx_task_hdl;
+/* Set once the AES key exists. Later writes run on the NimBLE callback. */
+static bool s_blufi_rx_retired;
+
+static void blufi_rx_dispatch(blufi_rx_item_t *item)
+{
+    if (item->data == NULL) {
+        return;
+    }
+    btc_blufi_recv_handler_with_session(item->data, item->len, item->session_id);
+    free(item->data);
+    item->data = NULL;
+}
 
 static void blufi_rx_task(void *arg)
 {
     blufi_rx_item_t item;
+    (void)arg;
 
     while (xQueueReceive(s_blufi_rx_queue, &item, portMAX_DELAY) == pdTRUE) {
         if (item.data == NULL) {
             break;
         }
-
-        btc_blufi_recv_handler_with_session(item.data, item.len, item.session_id);
-        free(item.data);
+        blufi_rx_dispatch(&item);
+        if (s_blufi_rx_retired) {
+            break;
+        }
     }
 
+    while (s_blufi_rx_queue != NULL &&
+           xQueueReceive(s_blufi_rx_queue, &item, 0) == pdTRUE) {
+        blufi_rx_dispatch(&item);
+    }
+
+    /* Leave the queue for blufi_rx_worker_stop(). Deleting it here races
+     * with stop(), which wakes up once this handle is cleared. */
     s_blufi_rx_task_hdl = NULL;
     vTaskDelete(NULL);
 }
@@ -129,6 +150,10 @@ static void blufi_rx_worker_stop(void)
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
+    if (s_blufi_rx_queue == NULL) {
+        return;
+    }
+
     /* Drain and free any queued packets before deleting the queue. */
     blufi_rx_item_t item;
     while (xQueueReceive(s_blufi_rx_queue, &item, 0) == pdTRUE) {
@@ -137,6 +162,15 @@ static void blufi_rx_worker_stop(void)
 
     vQueueDelete(s_blufi_rx_queue);
     s_blufi_rx_queue = NULL;
+}
+
+void esp_blufi_rx_worker_release(void)
+{
+    s_blufi_rx_retired = true;
+    if (xTaskGetCurrentTaskHandle() == s_blufi_rx_task_hdl) {
+        return;
+    }
+    blufi_rx_worker_stop();
 }
 #endif /* !SOC_MPI_SUPPORTED */
 
@@ -278,12 +312,16 @@ static size_t write_value(uint16_t conn_handle, uint16_t attr_handle,
     }
 
 #if !SOC_MPI_SUPPORTED
-    if (s_blufi_rx_queue == NULL) {
+    if (pkt_len == 0) {
         free(flat_buf);
-        return BLE_ATT_ERR_INSUFFICIENT_RES;
-    }
-
-    if (pkt_len > 0) {
+    } else if (s_blufi_rx_retired) {
+        btc_blufi_recv_handler_with_session(flat_buf, pkt_len, session_id);
+        free(flat_buf);
+    } else {
+        if (blufi_rx_worker_start() != 0) {
+            free(flat_buf);
+            return BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
         blufi_rx_item_t item = {
             .data = flat_buf,
             .len = pkt_len,
@@ -293,8 +331,6 @@ static size_t write_value(uint16_t conn_handle, uint16_t attr_handle,
             free(flat_buf);
             return BLE_ATT_ERR_INSUFFICIENT_RES;
         }
-    } else {
-        free(flat_buf);
     }
 #else /* SOC_MPI_SUPPORTED */
     value->buf = os_msys_get(0, 0);
@@ -434,10 +470,8 @@ int esp_blufi_gatt_svr_init(void)
     int rc;
 
 #if !SOC_MPI_SUPPORTED
-    rc = blufi_rx_worker_start();
-    if (rc != 0) {
-        return rc;
-    }
+    /* A new host session may negotiate DH again. */
+    s_blufi_rx_retired = false;
 #endif
 
     ble_svc_gap_init();
@@ -445,17 +479,11 @@ int esp_blufi_gatt_svr_init(void)
 
     rc = ble_gatts_count_cfg(gatt_svr_svcs);
     if (rc != 0) {
-#if !SOC_MPI_SUPPORTED
-        blufi_rx_worker_stop();
-#endif
         return rc;
     }
 
     rc = ble_gatts_add_svcs(gatt_svr_svcs);
     if (rc != 0) {
-#if !SOC_MPI_SUPPORTED
-        blufi_rx_worker_stop();
-#endif
         return rc;
     }
 
@@ -521,6 +549,11 @@ esp_blufi_gap_event(struct ble_gap_event *event, void *arg)
             blufi_env.sec_mode = 0x0;
             blufi_env.is_connected = true;
             btc_blufi_env_unlock();
+#if !SOC_MPI_SUPPORTED
+            /* The previous link dropped the DH worker after the AES key.
+             * This link may run that exchange again. */
+            s_blufi_rx_retired = false;
+#endif
 
             btc_msg_t msg = {0};
             esp_blufi_cb_param_t param = {0};
